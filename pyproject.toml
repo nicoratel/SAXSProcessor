@@ -9,15 +9,15 @@ description = "Python toolkit for SAXS data reduction and analysis"
 authors = [{name = "Nicolas Ratel-Ramond"}]
 readme = "README.md"
 requires-python = ">=3.8"
-license = {text = "MIT"}
-keywords = ["SAED", "electron diffraction", "PDF", "RDF", "distribution function", "crystallography"]
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["SAXS", "small-angle X-ray scattering", "scattering", "pyFAI", "synchrotron", "detector correction"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.8",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Physics",
@@ -41,7 +41,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/nicoratel/SAXSProcessor"
 Documentation = "https://github.com/nicoratel/SAXSProcessor/wiki"
-Repository = "https://github.com/nicoratel"
+Repository = "https://github.com/nicoratel/SAXSProcessor"
 Issues = "https://github.com/nicoratel/SAXSProcessor/issues"
 
 [tool.setuptools.packages.find]
