@@ -11,7 +11,10 @@ from scipy.interpolate import interp1d, griddata
 import pandas as pd
 
 # PyFAI imports
-from pyFAI.integrator.azimuthal import AzimuthalIntegrator
+try:
+    from pyFAI.integrator.azimuthal import AzimuthalIntegrator
+except ModuleNotFoundError:
+    from pyFAI.azimuthalIntegrator import AzimuthalIntegrator
 import pyFAI.detectors
 
 
