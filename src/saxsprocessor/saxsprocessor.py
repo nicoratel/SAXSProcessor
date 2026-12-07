@@ -60,7 +60,14 @@ class SAXSProcessor:
         frame : int or 'mean'
             index of frame to consider or data average if 'mean'
         binning : int
-            Downsampling factor
+            Additional software downsampling factor (on top of any hardware
+            binning already recorded in the file metadata). Each output
+            pixel averages a (binning x binning) block of raw pixels; the
+            mask is downsampled with an OR rule (one masked input pixel
+            masks the whole output pixel). pixel_size_x/z, x_center/z_center
+            and num_pixel_x/z are updated accordingly, so Q-grids computed
+            afterwards (compute_q_grids, mapping) are automatically
+            consistent with the binned data.
         mask : str
             Path to mask file (pyFAI - EDF format)
         
@@ -124,20 +131,41 @@ class SAXSProcessor:
                 maskimage = fabio.open(mask)
                 self.mask = mask
                 self.maskdata = maskimage.data
-                
-                
+
+
             else:
                 raise ValueError('Mask must be in EDF format')
         else:
-            self.maskdata = np.zeros_like(self.data)   
+            self.mask = None
+            self.maskdata = np.zeros((self.num_pixel_x, self.num_pixel_z))
         # Average frames if needed
+        if frame == 'mean':
+            self.frame = 0
+        else:   
+            self.frame = frame
         if len(self.data.shape) == 3:
             if frame == 'mean':
                 print('SAXSProcessor uses data average')
                 self.data = np.mean(self.data, axis=0)
+                
             else:
                 print(f'Extraction of frame #{frame}/{self.data.shape[0]}')
-                self.data = self.data[frame] 
+                self.data = self.data[frame]
+                
+
+        # Apply software (post-acquisition) binning, on top of any hardware
+        # binning already folded into bin_x/bin_y above. Downsamples data,
+        # mask, pixel size and beam center together, so that pixel_size_x/z,
+        # x_center/z_center, num_pixel_x/z stay consistent with self.data and
+        # self.maskdata for every downstream computation (pyFAI integrator,
+        # Q-grids, mapping, caving...).
+        if self.binning != 1:
+            self.data, self.maskdata, self.x_center, self.z_center = self._apply_binning(
+                self.data, self.maskdata, self.binning, self.x_center, self.z_center
+            )
+            self.pixel_size_x *= self.binning
+            self.pixel_size_z *= self.binning
+            self.num_pixel_x, self.num_pixel_z = self.data.shape
 
         # build pyFAI azimuthal integrator
         detector = pyFAI.detectors.Detector(pixel1=self.pixel_size_x, pixel2=self.pixel_size_z)
@@ -150,6 +178,8 @@ class SAXSProcessor:
             ref_data = self.reffile.data
             if len(ref_data.shape) == 3:
                 ref_data = np.mean(ref_data, axis=0)
+            if self.binning != 1:
+                ref_data = self._rebin_mean(ref_data, self.binning)
             if autosubstract:
                 k = self.determine_k(self.data, ref_data)
             self.data = self.data - k * ref_data
@@ -203,7 +233,68 @@ class SAXSProcessor:
         
         
 
-          
+
+    @staticmethod
+    def _crop_to_blocks(array, binning):
+        """Crop trailing rows/cols so shape is an exact multiple of `binning`."""
+        nx, nz = array.shape
+        nx_new, nz_new = nx // binning, nz // binning
+        if nx_new == 0 or nz_new == 0:
+            raise ValueError(
+                f"binning={binning} is too large for detector size ({nx}x{nz})"
+            )
+        nx_crop, nz_crop = nx_new * binning, nz_new * binning
+        if (nx_crop, nz_crop) != (nx, nz):
+            print(
+                f"Detector size ({nx}x{nz}) is not a multiple of binning={binning}; "
+                f"cropping trailing pixels to ({nx_crop}x{nz_crop}) before rebinning."
+            )
+        return array[:nx_crop, :nz_crop], nx_new, nz_new
+
+    @classmethod
+    def _rebin_mean(cls, data, binning):
+        """Block-average a 2D array by `binning` (used for intensity data)."""
+        cropped, nx_new, nz_new = cls._crop_to_blocks(data, binning)
+        blocks = cropped.reshape(nx_new, binning, nz_new, binning)
+        return blocks.mean(axis=(1, 3))
+
+    @classmethod
+    def _rebin_mask(cls, maskdata, binning):
+        """
+        Block-OR a 2D mask by `binning`: a single masked input pixel is
+        enough to mark the whole output pixel as masked (maskdata == 1), so
+        binning can never "dilute" a bad pixel into a seemingly valid
+        intensity.
+        """
+        cropped, nx_new, nz_new = cls._crop_to_blocks(maskdata, binning)
+        blocks = cropped.reshape(nx_new, binning, nz_new, binning)
+        return (blocks != 0).any(axis=(1, 3)).astype(maskdata.dtype)
+
+    @classmethod
+    def _apply_binning(cls, data, maskdata, binning, x_center, z_center):
+        """
+        Downsample a 2D detector image and its mask by an integer factor.
+
+        Returns
+        -------
+        data_binned, maskdata_binned, x_center_binned, z_center_binned
+        """
+        if binning < 1 or int(binning) != binning:
+            raise ValueError(f"binning must be a positive integer, got {binning}")
+        binning = int(binning)
+
+        data_binned = cls._rebin_mean(data, binning)
+        maskdata_binned = cls._rebin_mask(maskdata, binning)
+
+        # Keep the beam center at the same physical position: a binned pixel
+        # i' averages original pixels [i'*b, i'*b + b - 1], centered on
+        # i'*b + (b-1)/2, so x_center must shift by that half-block offset
+        # before being rescaled by the binning factor.
+        x_center_binned = (x_center - (binning - 1) / 2) / binning
+        z_center_binned = (z_center - (binning - 1) / 2) / binning
+
+        return data_binned, maskdata_binned, x_center_binned, z_center_binned
+
     def update_ai(self, x_center = None, z_center = None, D = None):
         """
         Update the pyFAI azimuthal integrator with new parameters.
@@ -364,7 +455,7 @@ class SAXSProcessor:
         output_dir = output_dir if output_dir is not None else self.path + '/sasview_exports/'
         os.makedirs(output_dir, exist_ok=True)
 
-        outputfilename = f"{output_dir}/{self.samplename}_{self.file_number}.dat"
+        outputfilename = f"{output_dir}/{self.samplename}_{self.file_number}_frame{self.frame:03d}.dat"
 
         # ---------- grilles q ----------
         qx, qy, qz = self.compute_q_grids()

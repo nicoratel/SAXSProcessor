@@ -352,15 +352,13 @@ class h5File_SWING:
                 "Comment": str(self.samplename)
             } 
         maskdata = 1 - maskdata
-        if self. nb_frames==1:
+        if len(self.data.shape) == 2:
             masksize = self.data.shape
+        elif len(self.data.shape) == 3:
+            masksize = self.data.shape[1:]
         else:
-            if len(self.data.shape) == 3:
-                masksize = self.data.shape[1:]
-                
-            else:
-                masksize = self.data.shape[2:]
-        maskdata.reshape(masksize)
+            masksize = self.data.shape[2:]
+        maskdata = maskdata.reshape(masksize)
         # Write mask file
         outputname = os.path.join(self.folder,'mask_pyfai.edf')
         obj = fabio.edfimage.EdfImage(header=header,data=maskdata)
