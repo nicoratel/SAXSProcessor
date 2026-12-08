@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "SAXSProcessor"
-version = "0.2.1"
+version = "0.2.2"
 description = "Python toolkit for SAXS data reduction and analysis"
 authors = [{name = "Nicolas Ratel-Ramond"}]
 readme = "README.md"
