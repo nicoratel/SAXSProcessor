@@ -24,6 +24,14 @@ except ModuleNotFoundError:
     from pyFAI.azimuthalIntegrator import AzimuthalIntegrator
 import pyFAI.detectors
 
+# sasmodels import (optional, only required for compute_Porod_invariant)
+try:
+    from sasmodels.core import load_model
+    from sasmodels.direct_model import call_kernel
+    _SASMODELS_AVAILABLE = True
+except ModuleNotFoundError:
+    _SASMODELS_AVAILABLE = False
+
 
 class SAXSProcessor:
     """
@@ -36,6 +44,7 @@ class SAXSProcessor:
                  reference_file: str = None,
                  k =1,
                  autosubstract: bool = True,
+                 intensity_calibration_coeff: float = 1.0,
                  instrument='ID02',
                  frame = 'mean',
                  binning: int = 1,
@@ -55,6 +64,12 @@ class SAXSProcessor:
             Multiplier factor for reference substraction
         autosubstract: bool = True
             Automatic determination of k factor for reference subtraction
+        intensity_calibration_coeff : float = 1.0
+            Multiplicative factor applied to `self.data` (after reference
+            subtraction) to convert it to absolute intensity units. Left at
+            1.0 by default (uncalibrated data). Determined once on a
+            reference dataset (e.g. a pure solvent) via `calibrate_intensity`,
+            then reused here for subsequent sample datasets.
         instrument : str
             'ID02', 'SWING', or 'LGC'
         frame : int or 'mean'
@@ -183,6 +198,9 @@ class SAXSProcessor:
             if autosubstract:
                 k = self.determine_k(self.data, ref_data)
             self.data = self.data - k * ref_data
+
+        # Calibrate intensity using provided coefficient
+        self.data *= intensity_calibration_coeff
         
         # Store mapping parameter
         self.mapping = mapping
@@ -993,7 +1011,234 @@ class SAXSProcessor:
             np.savetxt(output, np.column_stack([q, I]))
             
         return q, I
-    
+
+    def compute_Porod_invariant(self,
+                                 azimuth=0,
+                                 width=360,
+                                 save_profile=False,
+                                 q_fit_range=None,
+                                 p0=None,
+                                 fixed=None,
+                                 bounds=None,
+                                 q_min_extrap=1e-5,
+                                 q_max_extrap=2.0,
+                                 n_points=20000,
+                                 plot=True,
+                                 save=True,
+                                 output_dir=None):
+        """
+        Fit the radial SAXS profile with a Guinier-Porod model (sasmodels)
+        and compute the Porod invariant from the fitted model.
+
+        The radial profile is obtained directly from
+        `extract_radial_profile` (full ring by default, i.e.
+        azimuth=0, width=360), using the reference-corrected `self.data`.
+        The data are fitted with the sasmodels 'guinier_porod' model
+        (parameters: scale, rg, s, porod_exp, background), and the fitted
+        model is then evaluated over an extrapolated q-range and numerically
+        integrated to obtain the Porod invariant:
+
+            Q = integral_0^inf [I_fit(q) - background] * q**2 dq
+
+        The constant `background` term is subtracted before integration
+        since it is an incoherent contribution (not part of the coherent
+        scattering signal) and would otherwise make the integral diverge
+        over an extended q-range.
+
+        Parameters
+        ----------
+        azimuth : float, optional
+            Central azimuthal angle (°) passed to `extract_radial_profile`
+            (default: 0).
+        width : float, optional
+            Angular sector full width (°) passed to `extract_radial_profile`.
+            Default is 360 (full ring, isotropic radial profile).
+        save_profile : bool, optional
+            If True, also save the raw radial profile extracted via
+            `extract_radial_profile` (default: False).
+        q_fit_range : tuple(float, float) or None, optional
+            (qmin, qmax) restricting the data used for the fit. If None,
+            all finite, strictly positive points are used.
+        p0 : dict or None, optional
+            Initial guesses for a subset of {'scale', 'rg', 's',
+            'porod_exp', 'background'}. Missing entries are estimated
+            automatically; in particular, if 'rg' is not given, several
+            candidate seeds spanning the measured q-range are tried and
+            the best fit (lowest chi²) is kept, since Guinier-Porod fits
+            are prone to local minima.
+        fixed : dict or None, optional
+            Parameters held fixed at the given value during the fit, e.g.
+            {'porod_exp': 4.0} to impose Porod's law for a sharp interface.
+        bounds : dict or None, optional
+            Per-parameter (min, max) bounds overriding the defaults.
+        q_min_extrap, q_max_extrap : float, optional
+            Bounds (Å⁻¹) of the q-range over which the fitted model is
+            evaluated and integrated to compute the invariant.
+        n_points : int, optional
+            Number of log-spaced points used to sample the fitted model
+            over [q_min_extrap, q_max_extrap].
+        plot : bool, optional
+            Plot the experimental data, the fit and the extrapolation.
+        save : bool, optional
+            Save the fit parameters and invariant value to a text file.
+        output_dir : str or None, optional
+            Output directory. If None, defaults to
+            `<self.path>/porod_invariant/`.
+
+        Returns
+        -------
+        invariant : float
+            Porod invariant Q (units follow those of q and I).
+        popt : dict
+            Fitted Guinier-Porod parameters
+            {'scale', 'rg', 's', 'porod_exp', 'background'}.
+        """
+        if not _SASMODELS_AVAILABLE:
+            raise ImportError(
+                "sasmodels is required to compute the Porod invariant "
+                "(pip install sasmodels)."
+            )
+
+        q, I = self.extract_radial_profile(
+            azimuth=azimuth, width=width, save=save_profile, output_dir=output_dir
+        )
+        q = np.asarray(q, dtype=float)
+        I = np.asarray(I, dtype=float)
+
+        valid = np.isfinite(q) & np.isfinite(I) & (q > 0) & (I > 0)
+        q_fit, I_fit = q[valid], I[valid]
+
+        if q_fit_range is not None:
+            qmin, qmax = q_fit_range
+            sel = (q_fit >= qmin) & (q_fit <= qmax)
+            q_fit, I_fit = q_fit[sel], I_fit[sel]
+
+        order = np.argsort(q_fit)
+        q_fit, I_fit = q_fit[order], I_fit[order]
+
+        if len(q_fit) < 5:
+            raise ValueError("Not enough valid data points to fit the Guinier-Porod model.")
+
+        model = load_model('guinier_porod')
+        kernel = model.make_kernel([q_fit])
+
+        param_names = ['scale', 'rg', 's', 'porod_exp', 'background']
+        fixed = dict(fixed) if fixed else {}
+        free_names = [name for name in param_names if name not in fixed]
+
+        # Automatic initial guesses
+        scale0 = I_fit[0]
+        background0 = max(np.percentile(I_fit, 1), 0.0)
+
+        default_p0 = dict(scale=scale0, rg=None, s=1.0, porod_exp=4.0, background=background0)
+        if p0:
+            default_p0.update(p0)
+        default_p0.update(fixed)
+
+        default_bounds = dict(
+            scale=(0.0, np.inf),
+            rg=(1e-3, np.inf),
+            s=(0.0, 2.0),
+            porod_exp=(1.0, 4.0),
+            background=(0.0, np.inf),
+        )
+        if bounds:
+            default_bounds.update(bounds)
+
+        lower_vec = [default_bounds[name][0] for name in free_names]
+        upper_vec = [default_bounds[name][1] for name in free_names]
+
+        def model_Iq(_q, *params):
+            pars = dict(zip(free_names, params))
+            pars.update(fixed)
+            return call_kernel(kernel, {name: pars[name] for name in param_names})
+
+        def run_fit(rg_guess):
+            trial_p0 = dict(default_p0)
+            if trial_p0['rg'] is None:
+                trial_p0['rg'] = rg_guess
+            p0_vec = [trial_p0[name] for name in free_names]
+            popt_vec, pcov = curve_fit(
+                model_Iq, q_fit, I_fit, p0=p0_vec,
+                bounds=(lower_vec, upper_vec), maxfev=20000, x_scale='jac'
+            )
+            resid = (model_Iq(q_fit, *popt_vec) - I_fit) / I_fit
+            return popt_vec, pcov, np.sum(resid ** 2)
+
+        if 'rg' in free_names and (not p0 or 'rg' not in p0):
+            # Multi-start on the initial Rg guess: Guinier-Porod fits are
+            # prone to local minima, so several candidate seeds spanning
+            # the measured q-range are tried and the best (lowest chi²) is
+            # kept, instead of relying on a single fragile estimate.
+            rg_candidates = [1.0 / q_fit[int(len(q_fit) * p / 100)] for p in (10, 25, 50, 75, 90)]
+        else:
+            rg_candidates = [default_p0['rg'] if default_p0['rg'] is not None else 50.0]
+
+        best = None
+        for rg_guess in rg_candidates:
+            try:
+                popt_vec, pcov, chi2 = run_fit(rg_guess)
+            except RuntimeError:
+                continue
+            if best is None or chi2 < best[2]:
+                best = (popt_vec, pcov, chi2)
+
+        if best is None:
+            raise RuntimeError("Guinier-Porod fit failed to converge for all initial guesses tried.")
+
+        popt_vec, pcov, _ = best
+        popt = dict(zip(free_names, popt_vec))
+        popt.update(fixed)
+
+        print("Guinier-Porod fit results:")
+        for name in param_names:
+            print(f"  {name} = {popt[name]:.6g}")
+
+        # Evaluate the fitted model over the extrapolated q-range and integrate
+        q_grid = np.logspace(np.log10(q_min_extrap), np.log10(q_max_extrap), n_points)
+        kernel_grid = model.make_kernel([q_grid])
+        I_grid = call_kernel(kernel_grid, popt)
+        I_grid_corrected = I_grid - popt['background']
+
+        invariant = np.trapz(I_grid_corrected * q_grid ** 2, q_grid)
+        print(f"Porod invariant Q = {invariant:.6g}")
+
+        I_fit_model = call_kernel(kernel, popt)
+
+        if output_dir is None:
+            output_dir = os.path.join(self.path, 'porod_invariant')
+        if save:
+            os.makedirs(output_dir, exist_ok=True)
+            outputfile = os.path.join(
+                output_dir, f'{self.samplename}_{self.file_number}_porod_invariant.dat'
+            )
+            with open(outputfile, 'w') as f:
+                f.write("# Guinier-Porod fit parameters\n")
+                for name in param_names:
+                    f.write(f"# {name} = {popt[name]:.6g}\n")
+                f.write(f"# Porod invariant Q = {invariant:.6g}\n")
+                f.write("q(A^-1) I_exp I_model\n")
+                np.savetxt(f, np.column_stack([q_fit, I_fit, I_fit_model]))
+            print(f"Porod invariant results saved to: {outputfile}")
+
+        if plot:
+            fig, ax = plt.subplots(figsize=(6, 5), dpi=150)
+            ax.loglog(q_fit, I_fit, 'o', ms=3, color='gray', label='Experimental data')
+            ax.loglog(q_fit, I_fit_model, '-', color='red', label='Guinier-Porod fit')
+            ax.loglog(q_grid, I_grid, '--', color='blue', alpha=0.5, label='Extrapolation')
+            ax.set_xlabel(r"$q$ (Å$^{-1}$)")
+            ax.set_ylabel("Intensity")
+            ax.legend()
+            ax.set_title(f"{self.samplename} — Porod invariant Q = {invariant:.4g}")
+            plt.tight_layout()
+            if save:
+                figname = os.path.join(
+                    output_dir, f'{self.samplename}_{self.file_number}_porod_invariant.png'
+                )
+                fig.savefig(figname, dpi=200)
+            plt.show()
+
+        return invariant, popt
 
 
 
@@ -1054,4 +1299,53 @@ class SAXSProcessor:
 
         except (RuntimeError, ValueError):
             return np.nan
-        
+
+
+
+    def calibrate_intensity(self, theoretical_SLD=6.52e-6, q_fit_range=[0.01,0.1]):
+        """
+        Determine the absolute intensity calibration coefficient from a
+        reference solvent dataset (e.g. water, hexane...).
+
+        This method should be run once on a SAXSProcessor instance built
+        from a pure-solvent reference measurement. Since such a solvent has
+        no coherent large-scale structure, its radial intensity profile is
+        essentially flat (q-independent) over the measured q-range, and its
+        mean value can be compared to the solvent's known scattering length
+        density to derive a calibration factor. The returned coefficient is
+        not applied to this instance; it is meant to be passed as
+        `intensity_calibration_coeff` when instantiating `SAXSProcessor`
+        for subsequent sample datasets.
+
+        Parameters
+        ----------
+        theoretical_SLD : float, optional
+            Known scattering length density of the reference solvent used
+            as the calibration standard (default: 6.52e-6, hexane; 9.47e-6, water), .
+        q_fit_range : list or tuple of float, optional
+            [qmin, qmax] (Å⁻¹) over which the measured intensity is
+            averaged (default: [0.01, 0.1]).
+
+        Returns
+        -------
+        calibration_coefficient : float
+            Ratio `theoretical_SLD / mean(I(q))` over `q_fit_range`, to be
+            used as `intensity_calibration_coeff` for later datasets.
+        """
+        q, I = self.extract_radial_profile(
+                    azimuth=0, width=360, save=False)
+        q = np.asarray(q, dtype=float)
+        I = np.asarray(I, dtype=float)
+
+        valid = np.isfinite(q) & np.isfinite(I) & (q > 0) & (I > 0)
+        q_fit, I_fit = q[valid], I[valid]
+
+        # Vaerage data in the specified q_fit_range
+        qmin, qmax = q_fit_range
+        sel = (q_fit >= qmin) & (q_fit <= qmax)
+        I_fit_range = I_fit[sel]
+        Iexperimental = np.mean(I_fit_range)
+
+        calibration_coefficient = theoretical_SLD / Iexperimental
+
+        return calibration_coefficient
