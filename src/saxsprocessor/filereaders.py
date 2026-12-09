@@ -207,16 +207,20 @@ class h5File_ID02:
 class h5File_SWING:
     """Handler for HDF5 files from SOLEIL-SWING beamline"""
     
-    def __init__(self, file: str, frame = 'mean', force_linescan = False):
+    def __init__(self, file: str, frame = 'mean', empty_file = None,force_linescan = False):
         """
         file: str
             path to h5 file
         frame: int or 'mean'
             frame index or average data if 'mean'
-        
+        empty_file: str or None
+            path to air file for transmission computation (optional)
+        force_linescan: bool
+            whether to force line scan mode
 
         """
         self.file = file
+        self.empty_file = empty_file
         self.file_number = self._extract_number()
         self.frame = frame
         if self.frame == 'mean':
@@ -275,13 +279,25 @@ class h5File_SWING:
             if self.step_z < 0.1:
                 self.step_z=0  
 
-            # Retrive sample transmission
-            self.transmission = f[group + '/sample_info/sample_transmission'][()] # transmission array for line scans
+            # Retrieve sample transmission (array of per-frame values, reduced below)
+            if self.empty_file is not None:
+                # empty transmission = mean over the empty file (air) acquisition
+                with h5py.File(self.empty_file, "r") as f_empty:
+                    group_empty = list(f_empty.keys())[0]
+                    empty_mi8B = np.atleast_1d(f_empty[group_empty + '/scan_data/averagemi8b'][()])
+                    empty_mi5B = np.atleast_1d(f_empty[group_empty + '/scan_data/averagemi5'][()])
+                empty_transmission = np.mean(empty_mi8B / empty_mi5B)
+                mi8B = np.atleast_1d(f[group + '/scan_data/averagemi8b'][()])
+                mi5B = np.atleast_1d(f[group + '/scan_data/averagemi5'][()])
+                transmission = (mi8B / mi5B) / empty_transmission
+            else:# fallback to default transmission if empty file is not provided
+                transmission = np.atleast_1d(f[group + '/sample_info/sample_transmission'][()]) # array for line scans
+            self.transmission_frames = transmission # per-frame values (used by convert2edf)
             if self.mean:
-                self.transmission = np.mean(self.transmission)  
+                self.transmission = np.mean(transmission)
             else:
-                self.transmission = f[group + '/sample_info/sample_transmission'][()][self.frame]   
-           
+                self.transmission = transmission[self.frame]
+
     def _extract_magnetic_field(self):
         match = re.search(r'(\d+)\s*mT', self.samplename)
         if match:
@@ -311,11 +327,28 @@ class h5File_SWING:
         return data
 
     def convert2edf(self, outputdir=None):
+        """
+        Write one EDF file per acquired frame (raw frames, independent of the
+        `frame` argument used at construction), with position and transmission
+        stored in the header.
+        """
+        frames = self.raw_data.reshape(-1, *self.raw_data.shape[-2:])
+        nb_frames = frames.shape[0]
+        transmission = np.broadcast_to(self.transmission_frames, (nb_frames,))
+        x_start = np.atleast_1d(self.position_x_start)[0]
+        z_start = np.atleast_1d(self.position_z_start)[0]
+        step_x = 1000 * (np.atleast_1d(self.position_x_end)[0] - x_start) / nb_frames
+        step_z = 1000 * (np.atleast_1d(self.position_z_end)[0] - z_start) / nb_frames
+        if step_z < 0.1:
+            step_z = 0
+
+        if outputdir is None:
+            outputdir = self.folder
+        else:
+            os.makedirs(outputdir, exist_ok=True)
+
         filelist = []
-        for i in range(self.nb_frames):
-            data2save = self.data[i]
-            x = self.position_x_start + i * self.step_x
-            z = self.position_z_start + i * self.step_z
+        for i in range(nb_frames):
             header = {
                 "WaveLength": str(self.wl),
                 "Center_1": str(self.x_center),
@@ -324,22 +357,16 @@ class h5File_SWING:
                 "PSize_2": str(self.pixel_size_z * self.bin_y),
                 "SampleDistance": str(self.D),
                 "Comment": str(self.samplename),
-                "x":str(x[0]),
-                "z":str(z[0]),
-                "TransmittedFlux":str(self.transmission[i]) if not self.mean else str(self.transmission)
-            } 
-            img = fabio.edfimage.edfimage(data=data2save, header=header)
-            
-            if outputdir is None:
-                outputdir = self.folder
-            else:
-                os.makedirs(outputdir, exist_ok=True)
-                
+                "x": str(x_start + i * step_x),
+                "z": str(z_start + i * step_z),
+                "TransmittedFlux": str(transmission[i])
+            }
+            img = fabio.edfimage.edfimage(data=frames[i], header=header)
             filename = os.path.join(outputdir, f'{self.samplename}_File_{self.file_number}_Img_{i}.edf')
             img.write(filename)
             filelist.append(filename)
         return filelist
-    
+
     def convert_SWING_mask(self,maskfile):
         maskdata = np.loadtxt(maskfile, delimiter = ';')
         header = {

@@ -1126,7 +1126,7 @@ def compute_orientation_map_SWING(
     return x_2d, z_2d, orientation_2d
 
 """
-def compute_orientation_map_SWING(
+def compute_orientation_map_SWING_old(
     h5path,
     prefix='lacroix',
     reference_file=None,
@@ -1159,7 +1159,7 @@ def compute_orientation_map_SWING(
     os.makedirs(edfpath, exist_ok=True)
 
     for h5file in tqdm(h5_filelist, desc="Converting h5 → EDF"):
-        SWING_file = h5File_SWING(h5file, mean=False)
+        SWING_file = h5File_SWING(h5file, frame=0)
         SWING_file.convert2edf(outputdir=edfpath)
 
     # === STEP 3: geometry
@@ -2008,7 +2008,7 @@ def compute_nematic_parameter_linescan_SWING_old(
     edfpath = os.path.join(h5dir, 'edf_files_linescan')
     os.makedirs(edfpath, exist_ok=True)
     
-    SWING_file = h5File_SWING(h5file, mean=False)
+    SWING_file = h5File_SWING(h5file, frame=0)
     SWING_file.convert2edf(outputdir=edfpath)
     
     # === STEP 3: Geometry (1 ligne × N colonnes)

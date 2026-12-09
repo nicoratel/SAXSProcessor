@@ -42,6 +42,8 @@ class SAXSProcessor:
     def __init__(self,
                  file: str,
                  reference_file: str = None,
+                 empty_file: str = None,
+                 I_0=1,
                  k =1,
                  autosubstract: bool = True,
                  intensity_calibration_coeff: float = 1.0,
@@ -49,8 +51,8 @@ class SAXSProcessor:
                  frame = 'mean',
                  binning: int = 1,
                  mask=None,
-                 average = True,
-                 mapping = False):
+                 mapping = False,
+                 frame_ref = 'mean'):
         """
         Initialize SAXS data processor.
         
@@ -60,6 +62,10 @@ class SAXSProcessor:
             Path to data file
         reference_file : str
             Path to reference data file for background subtraction
+        empty_file : SWING only str
+            Path to empty beam data file for transmission correction (no sample - SWING diodes normalization)
+        I_0: LGC only float =1
+            Incident flux on LGC instrument (transmission correction)
         k : float = 1
             Multiplier factor for reference substraction
         autosubstract: bool = True
@@ -74,6 +80,11 @@ class SAXSProcessor:
             'ID02', 'SWING', or 'LGC'
         frame : int or 'mean'
             index of frame to consider or data average if 'mean'
+        frame_ref : int, 'mean' or None
+            SWING only: frame of the reference file to subtract. None (default)
+            uses the same frame as the sample (point-by-point subtraction);
+            an int selects that frame (e.g. 0 for a single-frame solvent
+            reference); 'mean' averages the reference frames.
         binning : int
             Additional software downsampling factor (on top of any hardware
             binning already recorded in the file metadata). Each output
@@ -97,11 +108,21 @@ class SAXSProcessor:
             self.file = h5File_ID02(file)
             self.reffile = h5File_ID02(reference_file) if reference_file else None
         elif instrument == 'LGC':
-            self.file = EdfFile(file)
-            self.reffile = EdfFile(reference_file) if reference_file else None
+            self.file = EdfFile(file,I_0=I_0)
+            self.reffile = EdfFile(reference_file,I_0=I_0) if reference_file else None
         elif instrument == 'SWING':
-            self.file = h5File_SWING(file, frame = frame)
-            self.reffile = h5File_SWING(reference_file) if reference_file else None
+            self.file = h5File_SWING(file, frame = frame, empty_file = empty_file)
+            if reference_file:
+                ref_frame = frame if frame_ref is None else frame_ref
+                try:
+                    self.reffile = h5File_SWING(reference_file, frame = ref_frame, empty_file=empty_file)
+                except IndexError as e:
+                    raise ValueError(
+                        f"Reference file has no frame #{ref_frame} (sample frame = {frame}). "
+                        "Set frame_ref explicitly (e.g. frame_ref=0 or frame_ref='mean')."
+                    ) from e
+            else:
+                self.reffile = None
                         
         else:
             raise ValueError(f"Unknown instrument: {instrument}")
@@ -139,7 +160,7 @@ class SAXSProcessor:
             self.pixel_size_z *= self.bin_y
             #print(f'Due to binning, pixel size was modified to {self.pixel_size_x}x{self.pixel_size_z}')
         # Load and apply mask
-        print(f"Data shape après readout par filereader: {self.data.shape}")
+        print(f"Data shape after filereader readout: {self.data.shape}")
         print(f"Number of frames: {self.nb_frames}, Number of pixels (x, z): ({self.num_pixel_x}, {self.num_pixel_z})")
         if mask is not None:
             if mask.split('.')[-1] == 'edf':
@@ -191,6 +212,14 @@ class SAXSProcessor:
         # Substract reference if provided
         if self.reffile is not None:
             ref_data = self.reffile.data
+            # transmission corrections: sample and reference are each normalised by their own transmission
+            t_sample = getattr(self.file, 'transmission', None)
+            t_ref = getattr(self.reffile, 'transmission', None)
+            if all(t is not None and np.isfinite(t) and t > 0 for t in (t_sample, t_ref)):
+                self.data = self.data / t_sample
+                ref_data = ref_data / t_ref
+            else:
+                print(f'No valid transmission correction performed (sample: {t_sample}, reference: {t_ref})')
             if len(ref_data.shape) == 3:
                 ref_data = np.mean(ref_data, axis=0)
             if self.binning != 1:
