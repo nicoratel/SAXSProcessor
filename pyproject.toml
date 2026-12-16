@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "SAXSProcessor"
-version = "0.2.3"
+version = "0.2.4"
 description = "Python toolkit for SAXS data reduction and analysis"
 authors = [{name = "Nicolas Ratel-Ramond"}]
 readme = "README.md"
@@ -28,6 +28,7 @@ dependencies = [
     "scipy>=1.11.0,<2.0.0",
     "matplotlib>=3.8.0,<4.0.0",
     "sasmodels>=1.0.0",
+    "sasdata>=0.11.0,<0.12",
     "pyFAI>=2023.5.0",
     "h5py>=3.0.0",
     "tqdm>=4.60.0",
