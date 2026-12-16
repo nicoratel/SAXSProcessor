@@ -52,7 +52,8 @@ class SAXSProcessor:
                  binning: int = 1,
                  mask=None,
                  mapping = False,
-                 frame_ref = 'mean'):
+                 frame_ref = 'mean',
+                 invert_mask: bool = False):
         """
         Initialize SAXS data processor.
         
@@ -94,8 +95,11 @@ class SAXSProcessor:
             and num_pixel_x/z are updated accordingly, so Q-grids computed
             afterwards (compute_q_grids, mapping) are automatically
             consistent with the binned data.
-        mask : str
-            Path to mask file (pyFAI - EDF format)
+        mask : str or array
+            Mask, 1 = masked pixel: a pyFAI EDF file (.edf), a SWING mask (.txt, ';'
+            separated, 1 = good pixel, converted here), a .npy file or a 2D array.
+        invert_mask : bool
+            Swap masked and unmasked pixels after reading (for masks saved the other way).
         
         mapping : bool
             If True, compute Q-space mapping (Q_parallel, Q_perpendicular)
@@ -130,7 +134,7 @@ class SAXSProcessor:
         self.instrument = instrument
         self.file_number = self.file.file_number
         self.binning = binning
-        self.data = self.file.data.copy()
+        self.data = self.file.data.astype(float)   # float: raw EIGER frames are uint32
                
         # Extract metadata
         self.nb_frames = self.file.nb_frames
@@ -163,17 +167,13 @@ class SAXSProcessor:
         print(f"Data shape after filereader readout: {self.data.shape}")
         print(f"Number of frames: {self.nb_frames}, Number of pixels (x, z): ({self.num_pixel_x}, {self.num_pixel_z})")
         if mask is not None:
-            if mask.split('.')[-1] == 'edf':
-                maskimage = fabio.open(mask)
-                self.mask = mask
-                self.maskdata = maskimage.data
-
-
-            else:
-                raise ValueError('Mask must be in EDF format')
+            self.mask = mask
+            self.maskdata = self._read_mask(mask, self.data.shape[-2:])
+            if invert_mask:
+                self.maskdata = 1 - self.maskdata
         else:
             self.mask = None
-            self.maskdata = np.zeros((self.num_pixel_x, self.num_pixel_z))
+            self.maskdata = np.zeros(self.data.shape[-2:])
         # Average frames if needed
         if frame == 'mean':
             self.frame = 0
@@ -189,6 +189,11 @@ class SAXSProcessor:
                 self.data = self.data[frame]
                 
 
+        # Counting-statistics variance of each pixel, carried through binning, transmission,
+        # reference subtraction and calibration (used for the error column of export_sasview).
+        n_avg = getattr(self.file, 'n_averaged', 1)
+        self.variance = np.maximum(self.data.astype(float), 1.0) / n_avg
+
         # Apply software (post-acquisition) binning, on top of any hardware
         # binning already folded into bin_x/bin_y above. Downsamples data,
         # mask, pixel size and beam center together, so that pixel_size_x/z,
@@ -199,6 +204,7 @@ class SAXSProcessor:
             self.data, self.maskdata, self.x_center, self.z_center = self._apply_binning(
                 self.data, self.maskdata, self.binning, self.x_center, self.z_center
             )
+            self.variance = self._rebin_mean(self.variance, self.binning) / self.binning**2
             self.pixel_size_x *= self.binning
             self.pixel_size_z *= self.binning
             self.num_pixel_x, self.num_pixel_z = self.data.shape
@@ -217,19 +223,24 @@ class SAXSProcessor:
             t_ref = getattr(self.reffile, 'transmission', None)
             if all(t is not None and np.isfinite(t) and t > 0 for t in (t_sample, t_ref)):
                 self.data = self.data / t_sample
+                self.variance = self.variance / t_sample**2
                 ref_data = ref_data / t_ref
             else:
                 print(f'No valid transmission correction performed (sample: {t_sample}, reference: {t_ref})')
             if len(ref_data.shape) == 3:
                 ref_data = np.mean(ref_data, axis=0)
+            ref_var = np.maximum(ref_data, 0) / getattr(self.reffile, 'n_averaged', 1)
             if self.binning != 1:
                 ref_data = self._rebin_mean(ref_data, self.binning)
+                ref_var = self._rebin_mean(ref_var, self.binning) / self.binning**2
             if autosubstract:
                 k = self.determine_k(self.data, ref_data)
             self.data = self.data - k * ref_data
+            self.variance = self.variance + k**2 * ref_var
 
         # Calibrate intensity using provided coefficient
         self.data *= intensity_calibration_coeff
+        self.variance *= intensity_calibration_coeff**2
         
         # Store mapping parameter
         self.mapping = mapping
@@ -280,6 +291,29 @@ class SAXSProcessor:
         
         
 
+
+    @staticmethod
+    def _read_mask(mask, shape):
+        """Mask as a 0/1 array (1 = masked) from an EDF file, a SWING .txt mask
+        (';' separated, 1 = good pixel), a .npy file or an array."""
+        if isinstance(mask, np.ndarray):
+            m = np.asarray(mask, dtype=float)
+        else:
+            ext = str(mask).rsplit('.', 1)[-1].lower()
+            if ext == 'edf':
+                m = fabio.open(mask).data.astype(float)
+            elif ext == 'txt':
+                m = 1 - np.loadtxt(mask, delimiter=';')      # SWING convention: 1 = good pixel
+            elif ext == 'npy':
+                m = np.load(mask).astype(float)
+            else:
+                raise ValueError('Mask must be an .edf, a SWING .txt, a .npy file or an array')
+        if m.size == shape[0] * shape[1] and m.shape != tuple(shape):
+            m = m.reshape(shape)
+        if m.shape != tuple(shape):
+            raise ValueError(f"Mask {m.shape} does not match the image {tuple(shape)} "
+                             "(check the binning of the mask and of the data)")
+        return (m != 0).astype(float)
 
     @staticmethod
     def _crop_to_blocks(array, binning):
@@ -411,7 +445,14 @@ class SAXSProcessor:
     def apply_caving(self, max_iter=10):
         """
         Replace masked pixels with symmetric values relative to beam center.
-        
+
+        Vectorised with numpy (same result as the former double loop over all pixels,
+        which took minutes per image for a 2167 x 2070 detector). The symmetry
+        x -> 2 z_center - x, z -> 2 x_center - z is its own inverse, so one pass fills
+        every pixel whose symmetric pixel is valid; max_iter is kept for compatibility.
+        The mask as read is kept in `_original_maskdata`; export_sasview uses it, so
+        filled pixels are not exported unless export_sasview(caving=True).
+
         Parameters:
         -----------
         max_iter : int
@@ -421,23 +462,24 @@ class SAXSProcessor:
             self._original_maskdata = self.maskdata.copy()
         self.maskdata = self._original_maskdata.copy()
         self.data = np.where(self.maskdata == 1.0, np.nan, self.data)
+        nx, nz = self.data.shape
+        x = np.arange(nx)[:, None]
+        z = np.arange(nz)[None, :]
+        xsym = np.trunc(2 * self.z_center - x).astype(int) * np.ones((1, nz), dtype=int)
+        zsym = np.trunc(2 * self.x_center - z).astype(int) * np.ones((nx, 1), dtype=int)
 
         for it in range(max_iter):
-            modified = False
-            for x in range(int(self.num_pixel_x)):
-                for z in range(int(self.num_pixel_z)):
-                    if np.isnan(self.data[x, z]):
-                        xsym = int(2 * self.z_center - x)
-                        zsym = int(2 * self.x_center - z)
-
-                        if 0 <= xsym < int(self.num_pixel_x) and 0 <= zsym < int(self.num_pixel_z):
-                            if not np.isnan(self.data[xsym, zsym]):
-                                self.data[x, z] = self.data[xsym, zsym]
-                                self.maskdata[x, z] = 0
-                                modified = True
-
-            if not modified:
+            inside = (xsym >= 0) & (xsym < nx) & (zsym >= 0) & (zsym < nz)
+            target = np.isnan(self.data) & inside
+            source = np.zeros_like(target)
+            source[target] = ~np.isnan(self.data[xsym[target], zsym[target]])
+            fill = target & source
+            if not fill.any():
                 break
+            self.data[fill] = self.data[xsym[fill], zsym[fill]]
+            if hasattr(self, 'variance'):
+                self.variance[fill] = self.variance[xsym[fill], zsym[fill]]
+            self.maskdata[fill] = 0
 
     def compute_q_grids(self):
         """Compute Qx, Qy, Qz grids for the detector."""
@@ -458,92 +500,90 @@ class SAXSProcessor:
         return qx, qy, qz
 
     
-    def export_sasview(self, output_dir=None, q_range=None):
+    def export_sasview(self, output_dir=None, q_range=None, binning=1, roi=None, sectors=None,
+                       mirror=True, stride=1, layout="sasview", max_masked_fraction=0.5,
+                       quadrant=False, caving=False, fmt="%.6e"):
         """
-        Export the 2D scattering intensity to an ASCII file compatible with SASView.
+        Export the 2D image to a SasView 2D ASCII file that opens in the SasView GUI and with
+        sasmodels.data.load_data.
 
-        This method computes the reciprocal-space grids (qx, qy, qz), applies the
-        data mask by setting masked pixels to NaN, optionally restricts the exported
-        data to a given q-range, and writes the flattened data to a `.dat` file
-        readable by SASView as 2D data.
-
-        The exported file contains three columns:
-            - Qx : in-plane scattering vector component
-            - Qz : out-of-plane scattering vector component
-            - I(Qx, Qz) : scattering intensity
+        Default layout "sasview": a full rectangle of the detector grid (SasView's 2D reader
+        rebuilds the image as rows x columns and silently falls back to 1D when points are
+        missing), 9 columns Qx Qy I err(I) Qz SigmaQx SigmaQy fSubS Mask. Masked pixels and
+        points outside the ROI get Mask = 1 and are ignored by SasView and sasmodels.
+        err(I) comes from the counting statistics (self.variance), carried through binning,
+        transmission, reference subtraction and calibration.
 
         Parameters
         ----------
-        output_dir : str or None, optional
-            Directory where the SASView file will be written.
-            If None, a default directory `<self.path>/sasview_exports/` is used.
-            The directory is created if it does not exist.
+        output_dir : str or None
+            Default `<self.path>/sasview_exports/`.
+        q_range : (qmin, qmax) or None
+            Keep qmin <= |q| <= qmax, in ALL directions (a ring). Before (<= 0.2.3) only the
+            quadrant qx >= 0, qz >= 0 up to qmax was kept; `quadrant=True` restores that.
+        binning : int
+            Extra n x n binning for this export only, on top of the `binning` given to
+            SAXSProcessor. I = mean of the unmasked pixels of a block, err propagated,
+            a block more than `max_masked_fraction` masked is dropped. Leave 1 when the
+            constructor binning is used.
+        roi : (qx_min, qx_max, qz_min, qz_max) or None
+            Rectangular box.
+        sectors : [(chi0, half_width), ...] or None
+            Azimuthal slices in degrees (chi from +qx towards +qz); `mirror=True` also keeps
+            chi0 + 180.
+        stride : int
+            Keep every k-th point along each detector axis.
+        layout : "sasview" or "compact"
+            "compact" writes only the kept points (4 columns Qx Qy I err): smallest file,
+            reads with sasview2d.load_sasmodels or np.loadtxt, NOT in the SasView GUI.
+        caving : bool
+            False (default): only measured pixels are exported, even after a plot or a
+            profile has filled the masked pixels by symmetry (apply_caving). True: fill
+            them by symmetry and export them too (the behaviour of the LPS copy of Dec 2026).
 
-        q_range : tuple(float, float) or None, optional
-            Tuple `(qmin, qmax)` defining the range of q values to export.
-            Only values in the range `[0, qmax]` are kept for both Qx and Qz.
-            If `qmin` is not zero, it is automatically reset to zero and a warning
-            is printed. If None, the full q-range is exported.
-
-        Notes
-        -----
-        - Masked pixels (`self.maskdata == 1`) are written as NaN values.
-        - The data are flattened before export, as required by SASView for 2D data.
-        - The output filename follows the pattern:
-        `<output_dir>/<samplename>_<file_number>.dat`.
-
-        Output
-        ------
-        A text file in ASCII format compatible with SASView 2D data import.
+        Returns
+        -------
+        str : path of the written file `<samplename>_<number>_frame<k>[_tags].dat`
         """
+        from .sasview2d import reduce_arrays, reduction_tag, write_dat2d
 
-
-        # ---------- dossier de sortie ----------
-        output_dir = output_dir if output_dir is not None else self.path + '/sasview_exports/'
+        output_dir = output_dir if output_dir is not None else os.path.join(self.path, 'sasview_exports')
         os.makedirs(output_dir, exist_ok=True)
 
-        outputfilename = f"{output_dir}/{self.samplename}_{self.file_number}_frame{self.frame:03d}.dat"
-
-        # ---------- grilles q ----------
+        if caving:
+            self.apply_caving()
+            mask_used = self.maskdata
+        else:   # the mask as read, whatever plots or profiles filled in the meantime
+            mask_used = getattr(self, '_original_maskdata', self.maskdata)
         qx, qy, qz = self.compute_q_grids()
-
-        # ---------- intensité avec masque → NaN ----------
         intensity = self.data.astype(float).copy()
-        intensity[self.maskdata == 1] = np.nan
+        intensity[mask_used == 1] = np.nan
+        dI = np.sqrt(np.maximum(getattr(self, 'variance', np.maximum(np.abs(intensity), 1.0)), 0.0))
 
-        # ---------- masque q_range (optionnel) ----------
-        if q_range is not None:
-            qmin, qmax = q_range
-            if qmin!=0:
-                print('Sasview export is performed in [0,qmax] range. qmin is set equal to 0.')
-                qmin=0
-            qmask = (
-                (qx >= 0) & (qx <= qmax) &
-                (qz >= 0) & (qz <= qmax)
-            )
-        else:
-            qmask = np.ones_like(intensity, dtype=bool)
+        if quadrant and q_range is not None:          # behaviour of version <= 0.2.3
+            qmax = q_range[1]
+            out = ~((qx >= 0) & (qx <= qmax) & (qz >= 0) & (qz <= qmax))
+            intensity[out] = np.nan
+            q_range = None
 
-        # ---------- flatten ----------
-        qx_flat = qx[qmask]
-        qz_flat = qz[qmask]
-        intensity_flat = intensity[qmask]
+        tag = reduction_tag(binning, roi, q_range, sectors, stride)
+        name = f"{self.samplename}_{self.file_number}_frame{self.frame:03d}"
+        if tag != "full":
+            name += "_" + tag
+        if layout == "compact":
+            name += "_compact"
+        outputfilename = os.path.join(output_dir, name + ".dat")
 
-        # ---------- écriture fichier ----------
-        header = "Data columns Qx - Qy - I(Qx,Qy)\n"
-        header += "ASCII data"
+        qx_o, qz_o, I_o, dI_o, excluded = reduce_arrays(
+            qx, qz, intensity, dI, binning=binning, roi=roi, q_range=q_range,
+            sectors=sectors, mirror=mirror, stride=stride, layout=layout,
+            max_masked_fraction=max_masked_fraction)
+        write_dat2d(outputfilename, qx_o, qz_o, I_o, dI_o, excluded=excluded, fmt=fmt)
 
-        data2write = np.column_stack((qx_flat, qz_flat, intensity_flat))
-
-        np.savetxt(
-            outputfilename,
-            data2write,
-            header=header,
-            comments=""
-        )
-
-        print(f"Export to SASView 2D format in : {outputfilename}")
-        
+        n_used = I_o.size if excluded is None else int((~excluded).sum())
+        print(f"Export to SASView 2D format in : {outputfilename}  ({n_used:,} points used, "
+              f"{os.path.getsize(outputfilename) / 1e6:.1f} MB)")
+        return outputfilename
 
     def plot2d_vsq(self, 
             q_range=[0, 0.2],
@@ -583,11 +623,8 @@ class SAXSProcessor:
         """
         
         # Apply caving if mask provided
-        if self.mask is not None:
-            if self.mask.split('.')[-1] == 'edf':  
-                self.apply_caving()
-            else:
-                print('Please provide a mask file edited with pyFAI and saved with ".edf" file extension')
+        if self.mask is not None:          # any mask: .edf, SWING .txt, .npy or array
+            self.apply_caving()
         
         # Use mapping if available
         if self.mapping:
@@ -847,11 +884,8 @@ class SAXSProcessor:
             Intensity values.
         """
         # Apply caving if mask provided
-        if self.mask is not None:
-            if self.mask.split('.')[-1] == 'edf':  
-                self.apply_caving()
-            else:
-                print('Please provide a mask file edited with pyFAI and saved with ".edf" file extension')
+        if self.mask is not None:          # any mask: .edf, SWING .txt, .npy or array
+            self.apply_caving()
         
         # Use mapping-based extraction if available
         if self.mapping:

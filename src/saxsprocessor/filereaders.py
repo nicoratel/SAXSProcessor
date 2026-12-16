@@ -205,79 +205,100 @@ class h5File_ID02:
 
 
 class h5File_SWING:
-    """Handler for HDF5 files from SOLEIL-SWING beamline"""
-    
-    def __init__(self, file: str, frame = 'mean', empty_file = None,force_linescan = False):
+    """Handler for HDF5 / NeXus (.h5, .nxs) files from SOLEIL-SWING beamline.
+
+    The EIGER images are NOT all loaded into memory: only the frame asked for is read,
+    and the mean is accumulated frame by frame (a 70-frame bin-1 file is 1.2 GB on disk;
+    loading it whole, as before, needs several GB of RAM and crashed on laptops).
+    The full stack is still available as `self.raw_data` (read on first use, then kept),
+    for convert2edf and the line-scan / mapping utilities.
+    """
+
+    def __init__(self, file: str, frame='mean', empty_file=None, force_linescan=False, mean=None):
         """
         file: str
-            path to h5 file
-        frame: int or 'mean'
-            frame index or average data if 'mean'
+            path to h5 / nxs file
+        frame: int, 'mean' or 'all'
+            int    -> that frame only (counted over all stored images, line scans flattened)
+            'mean' -> average of all frames (computed frame by frame, low memory)
+            'all'  -> the whole stack (n, ny, nx) in self.data
         empty_file: str or None
             path to air file for transmission computation (optional)
         force_linescan: bool
             whether to force line scan mode
-
+        mean: bool, deprecated
+            old keyword kept so that older notebooks still run:
+            mean=True is frame='mean', mean=False is frame='all'
         """
+        if mean is not None:                      # backwards compatibility (Dec 2025 version)
+            frame = 'mean' if mean else 'all'
         self.file = file
         self.empty_file = empty_file
-        self.file_number = self._extract_number()
-        self.frame = frame
-        if self.frame == 'mean':
-            self.mean = True
-        else:
-            self.mean = False    
         if not os.path.exists(file):
             raise FileNotFoundError(f"File {file} not found.")
-          
+        self.file_number = self._extract_number()
+        self.frame = frame
+        self.mean = (frame == 'mean')
+        self._raw_data = None
+
         self._extract_from_h5()
-        
+
         self.data = self._extract_scatteringdata()
         self.B = self._extract_magnetic_field()
-        
+
     def _extract_number(self):
-        filename = os.path.basename(self.file)
-        number = filename.split('_')[1]
-        return int(number)
+        """Scan number from names like 'bizien_00040_2026-03-19.nxs' or 'paineau_00187_0V.h5'.
+        Works with Windows and POSIX paths and with '_' in folder names."""
+        filename = re.split(r'[\\/]', self.file)[-1]
+        match = re.search(r'_(\d+)(?:_|\.|$)', filename)
+        if match:
+            return int(match.group(1))
+        digits = re.findall(r'\d+', filename)
+        return int(digits[0]) if digits else 0
 
     def _extract_from_h5(self):
         with h5py.File(self.file, "r") as f:
             group = list(f.keys())[0]
             self.samplename = f[group + '/sample_info/ChemSAXS/sample_name'][()].decode('utf-8')
-                       
+
             target = group + '/SWING/EIGER-4M'
             self.D = f[target + '/distance'][0] / 1000
             self.pixel_size_x = f[target + '/pixel_size_x'][0] * 1e-6
             self.pixel_size_z = f[target + '/pixel_size_z'][0] * 1e-6
             self.x_center = f[target + '/dir_beam_x'][0]
             self.z_center = f[target + '/dir_beam_z'][0]
+            self.nb_frames_acquired = int(f[target + '/nb_frames'][0])
             if self.mean:
-                self.nb_frames=1
+                self.nb_frames = 1
             else:
-                self.nb_frames = f[target + '/nb_frames'][0]
+                self.nb_frames = self.nb_frames_acquired
             self.bin_x = f[target + '/binning_x'][0]
             self.bin_y = f[target + '/binning_y'][0]
             self.acq_time = f[target + '/exposure_time'][0]
-                        
+
             target = group + '/SWING/i11-c-c03__op__mono'
             self.wl = f[target + '/wavelength'][0] * 1e-10
-                        
+
             self.folder = os.path.dirname(self.file)
 
+            # optional entries: missing in some files (older runs, synthetic test files)
+            def opt(path, default=None):
+                return f[path][()] if path in f else default
+
             # Retrieve Basler microscope image
-            self.basler_image = f[group + '/SWING/i11-c-c08__dt__basler_analyzer/image'][()]
+            self.basler_image = opt(group + '/SWING/i11-c-c08__dt__basler_analyzer/image')
             # Retrieve positions (start and end) for X and Z (for possible mapping or alignment)
-            self.position_x_start = f[group + '/SWING/i11-c-c08__ex__tab-mt_tx.4/position'][()]
-            self.position_x_end = f[group+'/SWING/i11-c-c08__ex__tab-mt_tx.4/position_post'][()]
-            self.position_z_start = f[group + '/SWING/i11-c-c08__ex__tab-mt_tz.4/position'][()]
-            self.position_z_end = f[group + '/SWING/i11-c-c08__ex__tab-mt_tz.4/position_post'][()]
+            self.position_x_start = opt(group + '/SWING/i11-c-c08__ex__tab-mt_tx.4/position', 0.0)
+            self.position_x_end = opt(group + '/SWING/i11-c-c08__ex__tab-mt_tx.4/position_post', 0.0)
+            self.position_z_start = opt(group + '/SWING/i11-c-c08__ex__tab-mt_tz.4/position', 0.0)
+            self.position_z_end = opt(group + '/SWING/i11-c-c08__ex__tab-mt_tz.4/position_post', 0.0)
             self.position = {'X_start': self.position_x_start, 'X_end': self.position_x_end,
                         'Z_start': self.position_z_start, 'Z_end': self.position_z_end}
             # Calculate step_x  and step_z
             self.step_x=1000*(self.position_x_end-self.position_x_start)/self.nb_frames
             self.step_z=1000*(self.position_z_end-self.position_z_start)/self.nb_frames
-            if self.step_z < 0.1:
-                self.step_z=0  
+            if np.all(np.abs(self.step_z) < 0.1):
+                self.step_z=0
 
             # Retrieve sample transmission (array of per-frame values, reduced below)
             if self.empty_file is not None:
@@ -291,37 +312,68 @@ class h5File_SWING:
                 mi5B = np.atleast_1d(f[group + '/scan_data/averagemi5'][()])
                 transmission = (mi8B / mi5B) / empty_transmission
             else:# fallback to default transmission if empty file is not provided
-                transmission = np.atleast_1d(f[group + '/sample_info/sample_transmission'][()]) # array for line scans
+                transmission = np.atleast_1d(opt(group + '/sample_info/sample_transmission', np.nan)) # array for line scans
             self.transmission_frames = transmission # per-frame values (used by convert2edf)
-            if self.mean:
+            if self.mean or self.frame == 'all':
                 self.transmission = np.mean(transmission)
             else:
-                self.transmission = transmission[self.frame]
+                self.transmission = transmission[self.frame] if transmission.size > 1 else transmission[0]
 
     def _extract_magnetic_field(self):
         match = re.search(r'(\d+)\s*mT', self.samplename)
         if match:
-            return int(match.group(1))  
+            return int(match.group(1))
         return 0
 
+    def _eiger_path(self, f):
+        return list(f.keys())[0] + '/scan_data/eiger_image'
+
+    @property
+    def raw_data(self):
+        """Whole image stack as stored in the file (read on first use, then kept)."""
+        if self._raw_data is None:
+            with h5py.File(self.file, "r") as f:
+                self._raw_data = np.array(f[self._eiger_path(f)])
+        return self._raw_data
+
+    @raw_data.setter
+    def raw_data(self, value):
+        self._raw_data = value
+
     def _extract_scatteringdata(self):
+        """Read the EIGER images. scan_data/eiger_image is (n, ny, nx) for a time series,
+        (n_lines, n_columns, ny, nx) for a 2D scan, or (n, 1, ny, nx) in some older files.
+        Frames are counted over all stored images (line scans flattened)."""
         with h5py.File(self.file, "r") as f:
-            group = list(f.keys())[0]
-            target = group + '/scan_data/eiger_image'
-            data_raw = np.array(f[target])
-            self.raw_data = data_raw
-                        
-        print(f"Raw data shape: {data_raw.shape}")
-        if (len(data_raw.shape)==3) & self.mean:
-            print('WARNING: SAXSProcessor uses averaged data')
-            data = np.mean(data_raw, axis=0) # average over lines
-        elif (len(data_raw.shape)==4) & self.mean:
-            print('WARNING: SAXSProcessor uses averaged data')
-            data = np.mean(np.mean(data_raw, axis=0), axis=0) # average over lines & columns scans
-        else:
-            print(f'SAXSProcessor used data of frame #{self.frame}/{self.nb_frames} total frames')
-            data = data_raw[self.frame]          
-        
+            dset = f[self._eiger_path(f)]
+            lead = dset.shape[:-2]                       # () for a single image
+            n_stored = int(np.prod(lead)) if lead else 1
+            self.nb_frames_stored = n_stored
+            print(f"Raw data shape: {dset.shape}")
+
+            def read(k):
+                return dset[np.unravel_index(k, lead)] if lead else dset[()]
+
+            if self.frame == 'mean':
+                if n_stored > 1:
+                    print(f'WARNING: SAXSProcessor uses data averaged over {n_stored} frames')
+                total = np.zeros(dset.shape[-2:], dtype=float)
+                for k in range(n_stored):
+                    total += read(k)
+                data = total / n_stored
+                self.n_averaged = n_stored
+            elif self.frame == 'all':
+                data = np.array(dset).reshape(-1, *dset.shape[-2:])
+                self._raw_data = np.array(dset) if dset.ndim != 3 else data
+                self.n_averaged = 1
+            else:
+                k = int(self.frame)
+                if not 0 <= k < n_stored:
+                    raise IndexError(f"frame {k} out of range: the file contains {n_stored} images")
+                print(f'SAXSProcessor used data of frame #{k}/{n_stored} total frames')
+                data = np.asarray(read(k))
+                self.n_averaged = 1
+
         self.num_pixel_x = data.shape[-2]
         self.num_pixel_z = data.shape[-1]
         return data
@@ -367,7 +419,11 @@ class h5File_SWING:
             filelist.append(filename)
         return filelist
 
-    def convert_SWING_mask(self,maskfile):
+    def convert_SWING_mask(self, maskfile, outputname=None):
+        """Convert a SWING .txt mask (';' separated, 1 = good pixel) into a pyFAI EDF mask
+        (1 = masked). Written to `outputname`, default <data folder>/mask_pyfai.edf
+        (note: converting a second mask in the same folder overwrites that file; give
+        `outputname`, or pass the .txt mask directly to SAXSProcessor(mask=...))."""
         maskdata = np.loadtxt(maskfile, delimiter = ';')
         header = {
                 "WaveLength": str(self.wl),
@@ -379,15 +435,14 @@ class h5File_SWING:
                 "Comment": str(self.samplename)
             } 
         maskdata = 1 - maskdata
-        if len(self.data.shape) == 2:
-            masksize = self.data.shape
-        elif len(self.data.shape) == 3:
-            masksize = self.data.shape[1:]
-        else:
-            masksize = self.data.shape[2:]
+        masksize = self.data.shape[-2:]
+        if maskdata.size != masksize[0] * masksize[1]:
+            raise ValueError(f"Mask {maskdata.shape} does not match the image {masksize} "
+                             "(check the binning of the mask and of the data)")
         maskdata = maskdata.reshape(masksize)
         # Write mask file
-        outputname = os.path.join(self.folder,'mask_pyfai.edf')
+        if outputname is None:
+            outputname = os.path.join(self.folder, 'mask_pyfai.edf')
         obj = fabio.edfimage.EdfImage(header=header,data=maskdata)
         obj.write(outputname)
         print(f'Mask file was successfully imported and converted in {outputname}')

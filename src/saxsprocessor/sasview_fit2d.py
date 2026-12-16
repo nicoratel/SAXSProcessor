@@ -12,8 +12,12 @@ import sasmodels.data
 import sasmodels.bumps_model
 from sasmodels.data import plot_theory
 import sasmodels.weights
-sasmodels.weights.load_weights('maier_saupe.py')
-sasmodels.weights.load_weights('maier_saupe_eq.py')
+import os as _os
+# Maier-Saupe orientation distributions, if the files are next to the notebook (or in this package)
+for _folder in (_os.getcwd(), _os.path.dirname(__file__)):
+    for _name in ('maier_saupe.py', 'maier_saupe_eq.py'):
+        if _os.path.exists(_os.path.join(_folder, _name)):
+            sasmodels.weights.load_weights(_os.path.join(_folder, _name))
 
 import bumps
 import bumps.fitters
@@ -34,6 +38,74 @@ plt.rc('image', cmap='jet')
 
 
 
+def roi_mask(qx, qy, roi_params=None):
+    """Boolean array, True for the points KEPT by the region of interest.
+
+    roi_params : dict, None or False
+        False                -> no ROI (every point kept)
+        None                 -> the default of version 0.2.3:
+                                {'qmax_x': 0.08, 'qmax_y': 0.03, 'q_center': 0.01}
+        dict, any of (as in the SasView mask editor):
+          'qmax_x', 'qmax_y'  |qx| < qmax_x and |qy| < qmax_y           (old keys, kept)
+          'q_center'          remove the disc |q| < q_center (beam stop)  (old key, kept)
+          'q_range'           (qmin, qmax): ring qmin <= |q| <= qmax
+          'box'               (qx_min, qx_max, qy_min, qy_max): keep this rectangle
+          'sectors'           [(chi0, half_width), ...] in degrees, chi from +qx towards +qy;
+                              with 'mirror': True (default) chi0 + 180 is kept too
+          'exclude_boxes'     [(qx_min, qx_max, qy_min, qy_max), ...] rectangles removed
+                              (beam-stop arm, detector gap, a streak)
+    """
+    keep = np.ones(np.shape(qx), dtype=bool)
+    if roi_params is False:
+        return keep
+    if roi_params is None:
+        roi_params = {'qmax_x': 0.08, 'qmax_y': 0.03, 'q_center': 0.01}
+    q = np.hypot(qx, qy)
+    if 'qmax_x' in roi_params:
+        keep &= np.abs(qx) < roi_params['qmax_x']
+    if 'qmax_y' in roi_params:
+        keep &= np.abs(qy) < roi_params['qmax_y']
+    if 'q_center' in roi_params:
+        keep &= q > roi_params['q_center']
+    if roi_params.get('q_range') is not None:
+        qmin, qmax = roi_params['q_range']
+        keep &= (q >= qmin) & (q <= qmax)
+    if roi_params.get('box') is not None:
+        x0, x1, y0, y1 = roi_params['box']
+        keep &= (qx >= x0) & (qx <= x1) & (qy >= y0) & (qy <= y1)
+    if roi_params.get('sectors'):
+        chi = np.degrees(np.arctan2(qy, qx))
+        insec = np.zeros(np.shape(qx), dtype=bool)
+        for chi0, half in roi_params['sectors']:
+            for c in ([chi0, chi0 + 180.0] if roi_params.get('mirror', True) else [chi0]):
+                insec |= np.abs((chi - c + 180.0) % 360.0 - 180.0) <= half
+        keep &= insec
+    for x0, x1, y0, y1 in roi_params.get('exclude_boxes', []):
+        keep &= ~((qx >= x0) & (qx <= x1) & (qy >= y0) & (qy <= y1))
+    return keep
+
+
+def set_dispersion(params, pd_n=None, pd_nsigma=None, pd_type=None):
+    """Fill in <par>_pd_n / _pd_nsigma / _pd_type for every <par>_pd given in `params`,
+    unless they are already set there. Returns a new dict.
+
+    pd_n, pd_nsigma, pd_type : a single value for all polydisperse parameters, or a dict
+    {'theta': 15, 'radius': 35, ...} per parameter. sasmodels defaults are 35 points and
+    3 sigma; orientation spreads (theta, phi, psi) in a 2D fit cost n_theta x n_phi x ...
+    evaluations per point, so 10-15 points each is usually enough to fit and 35 to check.
+    """
+    out = dict(params)
+    for key in list(params):
+        if not key.endswith('_pd'):
+            continue
+        par = key[:-3]
+        for suffix, value in (('_pd_n', pd_n), ('_pd_nsigma', pd_nsigma), ('_pd_type', pd_type)):
+            v = value.get(par) if isinstance(value, dict) else value
+            if v is not None and (par + suffix) not in params:
+                out[par + suffix] = v
+    return out
+
+
 def fit_2d_data(
     filename,
     model_name,
@@ -48,125 +120,102 @@ def fit_2d_data(
     ftol=1.5e-08,
     xtol=1.5e-08,
     verbose=True,
-    plot_results=True
+    plot_results=True,
+    mask=None,
+    pd_n=None,
+    pd_nsigma=None,
+    pd_type=None,
+    cutoff=1e-5,
 ):
     """
-    Effectue un ajustement 2D avec SASView/Bumps.
-    
-    Paramètres
+    2D fit with SASView / Bumps.
+
+    Points are never removed from the data: like in SasView, every point that is not used
+    is masked (data.mask = True), so the file keeps its detector grid, the plots show the
+    whole image, and the Mask column of files written by export_sasview is respected.
+
+    Parameters
     ----------
-    filename : str
-        Chemin vers le fichier de données 2D (.dat)
-    model_name : str
-        Nom du modèle SASView (ex: 'elliptical_cylinder')
+    filename : str or sasmodels Data2D
+        2D data file (.dat, any layout written by export_sasview) or data already loaded
+    model_name : str or sasmodels kernel
+        SASView model name (e.g. 'elliptical_cylinder') or a model loaded with load_model
     params : dict
-        Dictionnaire des paramètres du modèle
-    roi_params : dict, optional
-        Paramètres pour définir la région d'intérêt (ROI):
-        - 'qmax_x': float, limite en qx (défaut: 0.08)
-        - 'qmax_y': float, limite en qy (défaut: 0.03)
-        - 'q_center': float, rayon du masque circulaire central (défaut: 0.01)
-    fit_ranges : dict, optional
-        Dictionnaire définissant les plages de variation pour le fit.
-        Format: {'param_name': (min, max)}
-        Ex: {'scale': (0.005, 0.1), 'background': (0.01, 10)}
-    slicing : int, optional
-        Facteur de réduction des points de données (défaut: 10)
-        slicing=1 garde tous les points
-    error_coeff : float, optional
-        Coefficient d'erreur (défaut: 0.05 = 5%)
-    I_min : float, optional
-        Intensité minimale pour filtrer les données (défaut: 0.0001)
-    fit_method : str, optional
-        Méthode d'optimisation ('lm' pour Levenberg-Marquardt, défaut)
-    fit_steps : int, optional
-        Nombre d'étapes pour le fit (défaut: 20)
-    ftol : float, optional
-        Tolérance sur f(x) (défaut: 1.5e-08)
-    xtol : float, optional
-        Tolérance sur x (défaut: 1.5e-08)
-    verbose : bool, optional
-        Afficher les informations de progression (défaut: True)
-    plot_results : bool, optional
-        Afficher les graphiques (défaut: True)
-    
-    Retour
-    ------
-    dict
-        Dictionnaire contenant:
-        - 'model': le modèle fitté
-        - 'experiment': l'expérience bumps
-        - 'problem': le problème de fit
-        - 'results': les résultats du fit
-        - 'data_reduced': les données réduites utilisées
+        Model parameters (may include *_pd, *_pd_n, *_pd_nsigma, *_pd_type)
+    roi_params : dict, None or False
+        Region of interest, see roi_mask(). None keeps the default of version 0.2.3,
+        False uses the whole image.
+    fit_ranges : dict
+        {'param_name': (min, max)}: parameters to fit
+    slicing : int
+        Keep every k-th used point (k=1 keeps all)
+    error_coeff : float or None
+        dI = error_coeff * I (default 5 %, as before). None uses the error column of the
+        file (counting statistics from export_sasview).
+    I_min : float
+        Points with I <= I_min are not used
+    mask : bool array, optional
+        Extra points to exclude (True = excluded), same shape as the data
+    pd_n, pd_nsigma, pd_type : int / float / str, or dict per parameter
+        Number of points, width in sigma and distribution of every polydisperse parameter
+        (see set_dispersion). Lower pd_n makes 2D fits with orientation spreads much faster.
+    cutoff : float
+        sasmodels polydispersity cutoff (use 0 for the discrete size distributions)
+    fit_method, fit_steps, ftol, xtol, verbose, plot_results : as before
+
+    Returns
+    -------
+    dict with 'model', 'experiment', 'problem', 'results', 'data_reduced', 'kernel'
     """
-    
-    # Paramètres ROI par défaut
-    if roi_params is None:
-        roi_params = {
-            'qmax_x': 0.08,
-            'qmax_y': 0.03,
-            'q_center': 0.01
-        }
-    
     # 1. Load data
+    if isinstance(filename, str):
+        if verbose:
+            print(f"Loading data from {filename}...")
+        data2d = sasmodels.data.load_data(filename)
+    else:
+        data2d = filename
+    if not hasattr(data2d, 'qx_data'):
+        raise ValueError(f"{filename} was read as 1D data: SasView needs a full rectangle of the "
+                         "detector grid; export it again with export_sasview(layout='sasview')")
+
+    I_all = np.asarray(data2d.data, dtype=float)
+    qx_all = np.asarray(data2d.qx_data, dtype=float)
+    qy_all = np.asarray(data2d.qy_data, dtype=float)
+    file_mask = np.asarray(getattr(data2d, 'mask', None) if getattr(data2d, 'mask', None) is not None
+                           else np.zeros(I_all.shape, bool), dtype=bool)
+
+    # 2. Points used: not masked in the file, inside the ROI, I > I_min, finite
+    use = ~file_mask & roi_mask(qx_all, qy_all, roi_params) & np.isfinite(I_all) & (I_all > I_min)
+    if mask is not None:
+        use &= ~np.asarray(mask, dtype=bool)
+    n_roi = int(use.sum())
+    if slicing > 1:                       # every k-th used point
+        idx = np.flatnonzero(use)
+        use[:] = False
+        use[idx[::slicing]] = True
+
+    if error_coeff is None:
+        err = np.asarray(data2d.err_data, dtype=float)
+        if np.allclose(err[use], 1.0):
+            print("WARNING: the file has no real error column (all 1); using sqrt(I)")
+            err = np.sqrt(np.maximum(I_all, 1.0))
+    else:
+        err = error_coeff * np.abs(I_all)
+    err = np.where(err > 0, err, 1.0)
+
+    data_reduced_ROI = sasmodels.data.Data2D(x=qx_all, y=qy_all, z=I_all, dz=err)
+    data_reduced_ROI.mask = ~use
     if verbose:
-        print(f"Loading data from {filename}...")
-    data2d = sasmodels.data.load_data(filename)
-    
-    I_all = data2d.data
-    qx_all = data2d.qx_data
-    qy_all = data2d.qy_data
-    
-    # 2. Apply ROI masks
-    if verbose:
-        print("Applying ROI masks...")
-    
-    qmax_x = roi_params.get('qmax_x', 0.08)
-    qmax_y = roi_params.get('qmax_y', 0.03)
-    q_center = roi_params.get('q_center', 0.01)
-    
-    # Créer les masques booléens (vectorisé, plus efficace)
-    mask_intensity = I_all > I_min
-    mask_roi_x = np.abs(qx_all) < qmax_x
-    mask_roi_y = np.abs(qy_all) < qmax_y
-    mask_center = (qx_all**2 + qy_all**2) > q_center**2
-    
-    # Combiner tous les masques
-    mask_combined = mask_intensity & mask_roi_x & mask_roi_y & mask_center
-    
-    # Appliquer le masque
-    qx_filtered = qx_all[mask_combined]
-    qy_filtered = qy_all[mask_combined]
-    I_filtered = I_all[mask_combined]
-    error_filtered = error_coeff * I_filtered
-    
-    # Créer le tableau de données
-    data_np = np.column_stack([qx_filtered, qy_filtered, I_filtered, error_filtered])
-    
-    if verbose:
-        print(f"Number of points after filtering: {data_np.shape[0]}")
-    
-    # 3. Réduction des données (slicing)
-    size = data_np.shape[0]
-    data_reduced_ROI = sasmodels.data.Data2D(
-        x=data_np[0:size:slicing, 0], 
-        y=data_np[0:size:slicing, 1], 
-        z=data_np[0:size:slicing, 2],
-        dx=None, dy=None,
-        dz=data_np[0:size:slicing, 3]
-    )
-    
-    if verbose:
-        print(f"Number of points after slicing (/{slicing}): {data_np[0:size:slicing, 0].shape[0]}")
-    
-    # 4. Create model
+        print(f"Points: {I_all.size:,} in the data, {n_roi:,} in the ROI and not masked, "
+              f"{int(use.sum()):,} used for the fit (slicing {slicing})")
+
+    # 3. Model
     if verbose:
         print(f"Loading model: {model_name}")
-    kernel = sasmodels.core.load_model(model_name)
+    kernel = sasmodels.core.load_model(model_name) if isinstance(model_name, str) else model_name
+    params = set_dispersion(params, pd_n=pd_n, pd_nsigma=pd_nsigma, pd_type=pd_type)
     model = sasmodels.bumps_model.Model(model=kernel, **params)
-    
-    # 5. Apply fitting ranges
+
     if fit_ranges is not None:
         if verbose:
             print("Applying fitting ranges...")
@@ -175,44 +224,34 @@ def fit_2d_data(
                 getattr(model, param_name).range(min_val, max_val)
                 if verbose:
                     print(f"  {param_name}: [{min_val}, {max_val}]")
-    
-    # 6. Création de l'expérience
-    experiment = sasmodels.bumps_model.Experiment(data=data_reduced_ROI, model=model)
-    
-    # 7. Plot initial (before fit)
+            else:
+                print(f"  WARNING: {param_name} is not a parameter of {model_name}")
+
+    experiment = sasmodels.bumps_model.Experiment(data=data_reduced_ROI, model=model, cutoff=cutoff)
+
     if plot_results:
         plt.figure(figsize=(10, 5))
         plot_theory(data_reduced_ROI, experiment.theory(), view="log", limits=[0.1, 100])
         plt.title("Initial model (before fit)")
         plt.show()
-    
-    # 8. Fitting
+
     if verbose:
         print(f"\nStarting fit (method: {fit_method}, steps: {fit_steps})...")
-    
     problem = bumps.fitproblem.FitProblem(experiment)
-    results = bumps.fitters.fit(
-        problem, 
-        method=fit_method,
-        steps=fit_steps, 
-        ftol=ftol, 
-        xtol=xtol, 
-        verbose=verbose
-    )
-    
-    # 9. Plot final (after fit)
+    results = bumps.fitters.fit(problem, method=fit_method, steps=fit_steps,
+                                ftol=ftol, xtol=xtol, verbose=verbose)
+
     if plot_results:
         plt.figure(figsize=(10, 5))
         experiment.plot()
         plt.title("Fit result")
         plt.show()
-    
+
     if verbose:
         print("\n=== Fit summary ===")
         print(problem.summarize())
         print(f"\nChi² = {problem.chisq():.4f}")
-    
-    # 10. Retour des résultats
+
     return {
         'model': model,
         'experiment': experiment,
